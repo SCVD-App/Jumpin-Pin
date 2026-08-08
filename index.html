@@ -467,7 +467,7 @@ function JumpinPin() {
     // html2canvas isn't in the artifact-preview's allowed import list, so this
     // won't render inside the Claude artifact — but the real deployment is a
     // plain index.html like every other SCVD app, so load it there the same
-    // way ECEG does: <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    // way ECEG does: add the html2canvas CDN script tag to index.html's <head>
     if (typeof window.html2canvas === "undefined") {
       console.warn("html2canvas not loaded — add the CDN script tag as in ECEG's index.html");
       return;
