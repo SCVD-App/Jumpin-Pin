@@ -38,6 +38,27 @@ const MIN_CELL = 26;
 const MAX_CELL = 44;
 const MAX_BOARD_WIDTH = 560; // cap so it doesn't get silly on a tablet/desktop preview
 
+// ---------- Pro unlock (Stripe) ----------
+// Match this to whatever the deployed Worker's URL actually is once it's live.
+const WORKER_URL = "https://jumpinpin.emblen-scott.workers.dev";
+
+const LS_TOKEN = "jp_token";
+const LS_DEVICE = "jp_device";
+const LS_PRO = "jp_pro";
+
+// A random ID the client keeps forever, purely so the Worker can tell "same
+// device re-activating" apart from "a new device" without any real device
+// fingerprinting. Not a security boundary — just avoids double-counting a
+// legitimate user refreshing the post-checkout success page.
+function getDeviceId() {
+  let id = localStorage.getItem(LS_DEVICE);
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem(LS_DEVICE, id);
+  }
+  return id;
+}
+
 // ---------- Shape generators (pure geometry, no hand-placed holes) ----------
 
 function classicCross() {
@@ -396,9 +417,123 @@ function JumpinPin() {
   const [hint, setHint] = useState(false);
 
   const [themeKey, setThemeKey] = useState("dark");
-  const [isPro, setIsPro] = useState(false); // dev-only preview toggle — strip before ship
+  const [isPro, setIsPro] = useState(() => localStorage.getItem(LS_PRO) === "true");
   const [upsell, setUpsell] = useState(null);
   const t = THEMES[themeKey];
+
+  // ---------- Pro unlock flow state ----------
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [unlockNotice, setUnlockNotice] = useState(null); // transient status line under the unlock button
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreEmail, setRestoreEmail] = useState("");
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreSent, setRestoreSent] = useState(false);
+  const [manualTokenOpen, setManualTokenOpen] = useState(false);
+  const [manualToken, setManualToken] = useState("");
+
+  // Attempts to activate a token on this device: verify it's paid, then
+  // register this device against it (capped at 10 activations per token —
+  // see worker.js). Used both right after a Stripe redirect and when a
+  // restored token is pasted in manually.
+  const activateToken = useCallback(async (token) => {
+    setUnlockNotice("Checking your purchase…");
+    try {
+      // Payment confirmation can lag a beat or two behind the redirect while
+      // the Stripe webhook lands, so poll briefly rather than failing once.
+      let verified = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const res = await fetch(`${WORKER_URL}/verify-token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json();
+        if (data.valid) {
+          verified = data;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (!verified) {
+        setUnlockNotice("Couldn't confirm payment yet — try Restore Purchase in a minute.");
+        return;
+      }
+
+      const actRes = await fetch(`${WORKER_URL}/activate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, deviceId: getDeviceId() }),
+      });
+      const actData = await actRes.json();
+
+      if (actData.activated) {
+        localStorage.setItem(LS_TOKEN, token);
+        localStorage.setItem(LS_PRO, "true");
+        setIsPro(true);
+        setUnlockNotice(null);
+        setManualTokenOpen(false);
+        setManualToken("");
+      } else if (actData.reason === "activation limit reached") {
+        setUnlockNotice("This code has reached its device limit. Contact support@scvd.app if that's not right.");
+      } else {
+        setUnlockNotice("That code didn't check out — double check it and try again.");
+      }
+    } catch (e) {
+      setUnlockNotice("Something went wrong checking your purchase — try again shortly.");
+    }
+  }, []);
+
+  // On load: pick up ?jp_token=... from a Stripe redirect, or re-check a
+  // previously stored token that hasn't activated yet (e.g. tab closed
+  // mid-flow). Doesn't re-verify once isPro is already true locally.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const redirectToken = params.get("jp_token");
+    if (redirectToken) {
+      window.history.replaceState({}, "", window.location.pathname);
+      activateToken(redirectToken);
+      return;
+    }
+    const storedToken = localStorage.getItem(LS_TOKEN);
+    if (storedToken && localStorage.getItem(LS_PRO) !== "true") {
+      activateToken(storedToken);
+    }
+  }, [activateToken]);
+
+  const startCheckout = async () => {
+    setCheckoutBusy(true);
+    setUnlockNotice(null);
+    try {
+      const res = await fetch(`${WORKER_URL}/create-checkout`, { method: "POST" });
+      const data = await res.json();
+      if (data.url) {
+        window.location.href = data.url;
+      } else {
+        setUnlockNotice("Couldn't start checkout — try again shortly.");
+        setCheckoutBusy(false);
+      }
+    } catch (e) {
+      setUnlockNotice("Couldn't reach the store — check your connection and try again.");
+      setCheckoutBusy(false);
+    }
+  };
+
+  const submitRestore = async () => {
+    if (!restoreEmail.includes("@")) return;
+    setRestoreBusy(true);
+    try {
+      await fetch(`${WORKER_URL}/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: restoreEmail }),
+      });
+      setRestoreSent(true);
+    } catch (e) {
+      setRestoreSent(true); // same message either way — see worker.js /restore
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
 
   const [totalScore, setTotalScore] = useState(0);
   const [roundsPlayed, setRoundsPlayed] = useState(0);
@@ -892,32 +1027,157 @@ function JumpinPin() {
             borderRadius: 999,
             background: t.accentSoft,
             color: t.accent,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
           }}
         >
-          {upsell} is a Pro tone — unlock to use it
+          {upsell} is Pro
+          <button
+            onClick={startCheckout}
+            disabled={checkoutBusy}
+            style={{
+              border: "none",
+              borderRadius: 999,
+              padding: "3px 10px",
+              fontSize: 11,
+              fontWeight: 800,
+              background: t.accent,
+              color: t.bg,
+              cursor: "pointer",
+            }}
+          >
+            Unlock $2
+          </button>
         </div>
       )}
 
-      {/* dev-only preview toggle, remove before ship */}
-      <label
-        style={{
-          fontSize: 10,
-          color: t.muted,
-          display: "flex",
-          alignItems: "center",
-          gap: 5,
-          marginBottom: 14,
-          cursor: "pointer",
-        }}
-      >
-        <input
-          type="checkbox"
-          checked={isPro}
-          onChange={(e) => setIsPro(e.target.checked)}
-          style={{ transform: "scale(0.8)" }}
-        />
-        preview locked tones (dev only)
-      </label>
+      {/* Pro unlock / restore — replaces the old dev-only preview checkbox */}
+      {isPro ? (
+        <div style={{ fontSize: 10, color: t.accent, marginBottom: 14, fontWeight: 700 }}>
+          ✓ Pro unlocked
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, marginBottom: 14 }}>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button onClick={startCheckout} disabled={checkoutBusy} style={btnStyle(t, checkoutBusy, true)}>
+              {checkoutBusy ? "Redirecting…" : "Unlock Pro — $2"}
+            </button>
+            <button
+              onClick={() => { setRestoreOpen(true); setRestoreSent(false); }}
+              style={{ ...btnStyle(t, false), fontSize: 11, padding: "9px 10px" }}
+            >
+              Restore Purchase
+            </button>
+          </div>
+          {unlockNotice && (
+            <div style={{ fontSize: 10, color: t.muted, textAlign: "center", maxWidth: 260 }}>{unlockNotice}</div>
+          )}
+          <button
+            onClick={() => setManualTokenOpen((v) => !v)}
+            style={{ background: "none", border: "none", color: t.muted, fontSize: 10, textDecoration: "underline", cursor: "pointer" }}
+          >
+            have a code already?
+          </button>
+          {manualTokenOpen && (
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                value={manualToken}
+                onChange={(e) => setManualToken(e.target.value)}
+                placeholder="paste code"
+                style={{
+                  fontSize: 11,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  border: `1px solid ${t.panelBorder}`,
+                  background: t.panel,
+                  color: t.text,
+                  width: 160,
+                }}
+              />
+              <button
+                onClick={() => activateToken(manualToken.trim())}
+                disabled={!manualToken.trim()}
+                style={{ ...btnStyle(t, !manualToken.trim()), fontSize: 11, padding: "7px 12px" }}
+              >
+                Apply
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {restoreOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 2000,
+            background: "rgba(0,0,0,0.7)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+          onClick={() => setRestoreOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: 320,
+              width: "100%",
+              background: t.panel,
+              border: `1px solid ${t.panelBorder}`,
+              borderRadius: 14,
+              padding: 22,
+              color: t.text,
+            }}
+          >
+            <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>Restore Purchase</div>
+            {restoreSent ? (
+              <div style={{ fontSize: 12, color: t.muted, lineHeight: 1.6 }}>
+                If that email has a Jumpin' Pin purchase on file, a code is on its way — check your inbox and
+                paste it in via "have a code already?" below.
+              </div>
+            ) : (
+              <>
+                <div style={{ fontSize: 12, color: t.muted, marginBottom: 12, lineHeight: 1.5 }}>
+                  Enter the email you used at checkout — we'll send your unlock code to it.
+                </div>
+                <input
+                  type="email"
+                  value={restoreEmail}
+                  onChange={(e) => setRestoreEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  style={{
+                    width: "100%",
+                    fontSize: 13,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: `1px solid ${t.panelBorder}`,
+                    background: t.bg,
+                    color: t.text,
+                    marginBottom: 12,
+                  }}
+                />
+                <button
+                  onClick={submitRestore}
+                  disabled={restoreBusy || !restoreEmail.includes("@")}
+                  style={{ ...btnStyle(t, restoreBusy || !restoreEmail.includes("@"), true), width: "100%", justifyContent: "center" }}
+                >
+                  {restoreBusy ? "Sending…" : "Send my code"}
+                </button>
+              </>
+            )}
+            <button
+              onClick={() => setRestoreOpen(false)}
+              style={{ marginTop: 10, width: "100%", background: "none", border: "none", color: t.muted, fontSize: 11, cursor: "pointer" }}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Shape tabs — hidden during Challenge, board is fixed to Classic Cross */}
       {!isChallenge && (
