@@ -610,20 +610,34 @@ function JumpinPin() {
   };
 
   const inviteFriend = () => {
-    // Text-only, no image attached — bare app link, no query params, no
-    // referral tracking, matching ECEG's "Invite a Friend" exactly.
     const appUrl = window.location.origin + window.location.pathname;
-    const resultLine = isChallenge
+    const statLine = isChallenge
       ? `Classic Cross Challenge — ${challengeStrokes} (lower wins) · ${pegCount} peg${pegCount === 1 ? "" : "s"} left`
       : `${SHAPES[shapeKey].label}${mode === "timed" ? " (Timed)" : ""} — ${pegCount} peg${pegCount === 1 ? "" : "s"} left · ${roundPoints} pts`;
+    const badgeLine = pegCount === 0
+      ? "Perfect Clear"
+      : isChallenge
+      ? "Challenge Veteran"
+      : mode === "timed"
+      ? "Speed Runner"
+      : pegCount <= 2
+      ? "Sharp Shooter"
+      : "Peg Wrangler";
+    // Same "receipts" template used across every SCVD app (originated in
+    // ECEG, also now in Hnefatafl) — hook, blank, stat + badge lines,
+    // blank, CTA + 🎮 link. Keep this exact shape if this gets ported to
+    // Ur/Nine Men's Morris — only the stat/badge content should change.
     const shareText = [
-      "I just played Jumpin' Pin.",
-      resultLine,
+      "I just played Jumpin' Pin and I've got receipts.",
       "",
-      isChallenge ? `Beat my score — same board, same rules: ${appUrl}` : `Think you can beat it? ${appUrl}`,
+      statLine,
+      badgeLine,
+      "",
+      isChallenge ? "Beat my score — same board, same rules." : "Think you can beat it?",
+      `🎮 ${appUrl}`,
     ].join("\n");
     if (navigator.share) {
-      navigator.share({ title: "Jumpin' Pin", url: appUrl, text: shareText }).catch(() => {
+      navigator.share({ title: "Jumpin' Pin", text: shareText }).catch(() => {
         if (navigator.clipboard) navigator.clipboard.writeText(shareText);
         else fallbackCopy(shareText);
       });
@@ -918,6 +932,9 @@ function JumpinPin() {
       )}
 
       <div style={{ textAlign: "center", marginBottom: 12 }}>
+        <div style={{ fontSize: 11, letterSpacing: 4, color: t.muted, fontWeight: 700, marginBottom: 4 }}>
+          ANCIENT GAMES · 01
+        </div>
         <h1
           style={{
             fontSize: 27,
